@@ -31,7 +31,8 @@
 #include "QUtility.h"
 #include "ProcessorArch.h"
 #include "SslCertificate.h"
-#include "FileTransferService.h"
+#include "FileShareServer.h"
+#include "FileShareProtocol.h"
 #include "FileManagerDialog.h"
 #include "base/String.h"
 #include "common/DataDirectories.h"
@@ -140,23 +141,11 @@ MainWindow::MainWindow(QSettings& settings, AppConfig& appConfig) :
     // explicitly unset DeleteOnClose so the window can be show and hidden
     // repeatedly until InputLeap is finished
     setAttribute(Qt::WA_DeleteOnClose, false);
-    setAttribute(Qt::WA_X11NetWmWindowTypeDialog, false);
-    setAttribute(Qt::WA_OpaquePaintEvent, false);
-    setAutoFillBackground(true);
+    // mark the windows as sort of "dialog" window so that tiling window
+    // managers will float it by default (X11)
+    setAttribute(Qt::WA_X11NetWmWindowTypeDialog, true);
 
     ui_->setupUi(this);
-    setStyleSheet("QMainWindow, QWidget#centralwidget { background-color: rgb(35, 37, 46); }");
-
-    QPalette pal = palette();
-    pal.setColor(QPalette::Window, QColor(35, 37, 46, 255));
-    pal.setColor(QPalette::Base, QColor(35, 37, 46, 255));
-    setPalette(pal);
-    ui_->centralwidget->setAutoFillBackground(true);
-    ui_->centralwidget->setPalette(pal);
-
-    ui_->m_pGroupServer->setFocusPolicy(Qt::NoFocus);
-    ui_->m_pGroupClient->setFocusPolicy(Qt::NoFocus);
-
     setWindowIcon(QIcon(APP_LARGE_ICON));
     createMenuBar();
     loadSettings();
@@ -164,20 +153,6 @@ MainWindow::MainWindow(QSettings& settings, AppConfig& appConfig) :
 
     ui_->m_pLabelScreenName->setText(getScreenName());
     ui_->m_pLabelIpAddresses->setText(getIPAddresses());
-
-    ui_->m_pButtonFileManager->setIcon(style()->standardIcon(QStyle::SP_FileDialogStart));
-    ui_->m_pButtonFileManager->setVisible(false);
-    connect(ui_->m_pButtonFileManager, &QPushButton::clicked, this, &MainWindow::on_m_pButtonFileManager_clicked);
-
-    m_pFileTransferService = new inputleap::FileTransferService(this);
-    m_pFileTransferService->setLocalDeviceName(getScreenName());
-
-    connect(m_pFileTransferService, &inputleap::FileTransferService::deviceConnected,
-            this, &MainWindow::onFileServiceDeviceConnected);
-    connect(m_pFileTransferService, &inputleap::FileTransferService::deviceDisconnected,
-            this, &MainWindow::onFileServiceDeviceDisconnected);
-
-    m_pFileManagerDialog = new inputleap::FileManagerDialog(m_pFileTransferService, this);
 
 #if defined(Q_OS_WIN)
     // ipc must always be enabled, so that we can disable command when switching to desktop mode.
@@ -191,6 +166,9 @@ MainWindow::MainWindow(QSettings& settings, AppConfig& appConfig) :
 #if defined(Q_OS_MAC)
     resize(720, 550);
     setMinimumSize(720, 0);
+#elif defined(Q_OS_LINUX)
+    resize(700, 530);
+    setMinimumSize(700, 0);
 #endif
 
     m_SuppressAutoConfigWarning = true;
@@ -216,11 +194,13 @@ MainWindow::MainWindow(QSettings& settings, AppConfig& appConfig) :
             ui_->frame_fingerprint_details->hide();
             ui_->toolbutton_show_fingerprint->setArrowType(Qt::ArrowType::DownArrow);
         }
-        adjustSize();
     });
 
+    m_pFileShareServer = new FileShareServer(this);
+    ui_->m_pButtonFileManager->setEnabled(false);
+
     // resize window to smallest reasonable size
-    adjustSize();
+    resize(0, 0);
 }
 
 MainWindow::~MainWindow()
@@ -467,7 +447,6 @@ void MainWindow::appendLogRaw(const QString& text)
 #endif
     for (const auto& line : lines) {
         if (!line.isEmpty()) {
-            qDebug().noquote() << "[CORE]" << line;
             m_pLogWindow->appendRaw(line);
             updateFromLogLine(line);
         }
@@ -486,8 +465,7 @@ void MainWindow::checkConnected(const QString& line)
     // TODO: implement ipc connection state messages to replace this hack.
     if (line.contains("started server") ||
         line.contains("connected to server") ||
-        line.contains("server status: active") ||
-        line.contains("has connected"))
+        line.contains("server status: active"))
     {
         set_connection_state(AppConnectionState::CONNECTED);
 
@@ -632,9 +610,13 @@ void MainWindow::start_cmd_app()
 #endif
     }
 
+#ifndef Q_OS_LINUX
+
     if (m_ServerConfig.enableDragAndDrop()) {
         args << "--enable-drag-drop";
     }
+
+#endif
 
     if (!m_AppConfig->getCryptoEnabled()) {
         args << "--disable-crypto";
@@ -654,6 +636,37 @@ void MainWindow::start_cmd_app()
         stop_cmd_app();
         return;
     }
+
+    if (m_pFileShareServer) {
+        m_pFileShareServer->setScreenName(getScreenName());
+        m_pFileShareServer->start(getScreenName());
+
+        if (app_role() == AppRole::Client) {
+            const QString host = ui_->m_pLineEditHostname->text().trimmed();
+            if (!host.isEmpty()) {
+                auto sendReg = [this, host]() {
+                    if (!m_pFileShareServer || !m_pFileShareServer->isListening()) return;
+                    auto* sock = new QTcpSocket(this);
+                    connect(sock, &QTcpSocket::connected, this, [this, sock]() {
+                        QJsonObject reg;
+                        reg["screenName"] = getScreenName();
+                        reg["tcpPort"] = static_cast<int>(m_pFileShareServer->tcpPort());
+                        sock->write(fileshare::packMessage(
+                            fileshare::MsgType::RegisterPeer,
+                            QJsonDocument(reg).toJson(QJsonDocument::Compact)));
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    });
+                    connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+                    QTimer::singleShot(2500, sock, [sock]() { sock->abort(); sock->deleteLater(); });
+                    sock->connectToHost(host, fileshare::DEFAULT_TCP_PORT);
+                };
+                QTimer::singleShot(500, this, sendReg);
+                QTimer::singleShot(2500, this, sendReg);
+            }
+        }
+    }
+    ui_->m_pButtonFileManager->setEnabled(true);
 
     if (desktopMode)
     {
@@ -858,9 +871,13 @@ void MainWindow::stop_cmd_app()
 
     set_connection_state(AppConnectionState::DISCONNECTED);
 
-    if (m_pFileTransferService) {
-        m_pFileTransferService->stopServer();
+    if (m_pFileShareServer) {
+        m_pFileShareServer->stop();
     }
+    if (m_pFileManagerDialog && m_pFileManagerDialog->isVisible()) {
+        m_pFileManagerDialog->close();
+    }
+    ui_->m_pButtonFileManager->setEnabled(false);
 
     // HACK: deleting the object deletes the physical file, which is
     // bad, since it could be in use by the Windows service!
@@ -888,22 +905,12 @@ void MainWindow::stopDesktop()
 
     appendLogInfo("stopping InputLeap desktop process");
 
-    if (cmd_app_process_->state() != QProcess::NotRunning) {
+    if (cmd_app_process_->isOpen()) {
 #if SYSAPI_UNIX
-        pid_t pid = cmd_app_process_->processId();
-        kill(pid, SIGTERM);
-        if (!cmd_app_process_->waitForFinished(1500)) {
-            appendLogInfo("Process did not exit on SIGTERM within 1.5s, force killing (SIGKILL)...");
-            kill(pid, SIGKILL);
-            cmd_app_process_->waitForFinished(1000);
-        }
-#else
-        cmd_app_process_->terminate();
-        if (!cmd_app_process_->waitForFinished(1500)) {
-            cmd_app_process_->kill();
-            cmd_app_process_->waitForFinished(1000);
-        }
+        kill(cmd_app_process_->processId(), SIGTERM);
+        cmd_app_process_->waitForFinished(5000);
 #endif
+        cmd_app_process_->close();
     }
 
     delete cmd_app_process_;
@@ -953,8 +960,9 @@ void MainWindow::set_connection_state(AppConnectionState state)
         connected = true;
     }
 
-    ui_->m_pActionStartCmdApp->setEnabled(!connected);
-    ui_->m_pActionStopCmdApp->setEnabled(connected);
+    const bool runningOrConnecting = connected || (state == AppConnectionState::CONNECTING);
+    ui_->m_pActionStartCmdApp->setEnabled(!runningOrConnecting);
+    ui_->m_pActionStopCmdApp->setEnabled(runningOrConnecting);
 
     switch (state)
     {
@@ -968,24 +976,6 @@ void MainWindow::set_connection_state(AppConnectionState state)
 
         setStatus(tr("InputLeap is running."));
 
-        if (m_pFileTransferService) {
-            m_pFileTransferService->setLocalDeviceName(getScreenName());
-            m_pFileTransferService->startServer(24802);
-            if (app_role() == AppRole::Client) {
-                QString srvIp = ui_->m_pLineEditHostname->text().trimmed();
-                if (srvIp.isEmpty() && ui_->m_pComboServerList->count() > 0) {
-                    srvIp = ui_->m_pComboServerList->currentText().trimmed();
-                }
-                if (srvIp.contains(':')) {
-                    srvIp = srvIp.section(':', 0, 0);
-                }
-                if (!srvIp.isEmpty()) {
-                    m_pFileTransferService->connectToDevice(srvIp, 24802);
-                }
-            }
-            m_pFileTransferService->broadcastDiscovery();
-        }
-
         break;
     }
     case AppConnectionState::CONNECTING:
@@ -995,9 +985,6 @@ void MainWindow::set_connection_state(AppConnectionState state)
     case AppConnectionState::DISCONNECTED:
         ui_->m_pLabelPadlock->hide();
         setStatus(tr("InputLeap is not running."));
-        if (m_pFileTransferService) {
-            m_pFileTransferService->stopServer();
-        }
         break;
     case AppConnectionState::TRANSFERRING:
         break;
@@ -1008,7 +995,6 @@ void MainWindow::set_connection_state(AppConnectionState state)
     set_icon(state);
 
     connection_state_ = state;
-    updateFileManagerButton();
 }
 
 void MainWindow::setVisible(bool visible)
@@ -1199,6 +1185,7 @@ void MainWindow::on_m_pGroupClient_toggled(bool on)
     if (on) {
         updateZeroconfService();
     }
+    saveSettings();
 }
 
 void MainWindow::on_m_pGroupServer_toggled(bool on)
@@ -1207,6 +1194,7 @@ void MainWindow::on_m_pGroupServer_toggled(bool on)
     if (on) {
         updateZeroconfService();
     }
+    saveSettings();
 }
 
 bool MainWindow::on_m_pButtonBrowseConfigFile_clicked()
@@ -1375,7 +1363,7 @@ void MainWindow::downloadBonjour()
 
     if (m_DownloadMessageBox == nullptr) {
         m_DownloadMessageBox = new QMessageBox(this);
-        m_DownloadMessageBox->setWindowTitle("dog-editor-inputleap");
+        m_DownloadMessageBox->setWindowTitle("InputLeap");
         m_DownloadMessageBox->setIcon(QMessageBox::Information);
         m_DownloadMessageBox->setText("Installing Bonjour, please wait...");
 #if QT_VERSION_MAJOR < 6
@@ -1520,81 +1508,30 @@ void MainWindow::showLogWindow()
 
 void MainWindow::on_m_pButtonFileManager_clicked()
 {
-    if (m_pFileTransferService) {
-        m_pFileTransferService->broadcastDiscovery();
-        if (app_role() == AppRole::Client) {
-            QString srvIp = ui_->m_pLineEditHostname->text().trimmed();
-            if (srvIp.isEmpty() && ui_->m_pComboServerList->count() > 0) {
-                srvIp = ui_->m_pComboServerList->currentText().trimmed();
-            }
-            if (srvIp.contains(':')) {
-                srvIp = srvIp.section(':', 0, 0);
-            }
-            if (!srvIp.isEmpty()) {
-                m_pFileTransferService->connectToDevice(srvIp, 24802);
-            }
+    if (m_pFileShareServer) {
+        m_pFileShareServer->setScreenName(getScreenName());
+    }
+
+    if (!m_pFileManagerDialog) {
+        const quint16 port = m_pFileShareServer ? m_pFileShareServer->tcpPort() : 24802;
+        m_pFileManagerDialog = new FileManagerDialog(port, m_pFileShareServer, this);
+    }
+
+    QStringList hints;
+    const QString serverHost = ui_->m_pLineEditHostname->text().trimmed();
+    if (!serverHost.isEmpty()) {
+        hints << serverHost;
+    }
+    for (int i = 0; i < ui_->m_pComboServerList->count(); ++i) {
+        const QString itemText = ui_->m_pComboServerList->itemText(i).trimmed();
+        if (!itemText.isEmpty() && !hints.contains(itemText)) {
+            hints << itemText;
         }
     }
-    if (!m_pFileManagerDialog) {
-        m_pFileManagerDialog = new inputleap::FileManagerDialog(m_pFileTransferService, this);
-    }
-    m_pFileManagerDialog->refreshDeviceList();
+
+    m_pFileManagerDialog->setKnownPeerHints(hints);
+    m_pFileManagerDialog->refreshDevices();
     m_pFileManagerDialog->show();
     m_pFileManagerDialog->raise();
     m_pFileManagerDialog->activateWindow();
 }
-
-void MainWindow::onFileServiceDeviceConnected(const QString& name, const QString& ip)
-{
-    appendLogInfo(QString("File Manager: Remote device connected: %1 (%2)").arg(name, ip));
-    updateFileManagerButton();
-}
-
-void MainWindow::onFileServiceDeviceDisconnected(const QString& name, const QString& ip)
-{
-    appendLogInfo(QString("File Manager: Remote device disconnected: %1 (%2)").arg(name, ip));
-    updateFileManagerButton();
-}
-
-void MainWindow::updateFileManagerButton()
-{
-    if (!ui_->m_pButtonFileManager || !m_pFileTransferService) {
-        return;
-    }
-
-    if (connection_state_ != AppConnectionState::CONNECTED) {
-        ui_->m_pButtonFileManager->setVisible(false);
-        adjustSize();
-        return;
-    }
-
-    auto devs = m_pFileTransferService->getConnectedDevices();
-    if (!devs.isEmpty()) {
-        ui_->m_pButtonFileManager->setVisible(true);
-        ui_->m_pButtonFileManager->setEnabled(true);
-        if (devs.size() == 1) {
-            ui_->m_pButtonFileManager->setText(QString("File Manager (Connected: %1)").arg(devs.first().name));
-        } else {
-            ui_->m_pButtonFileManager->setText(QString("File Manager (%1 Devices Connected)").arg(devs.size()));
-        }
-    } else {
-        if (app_role() == AppRole::Client) {
-            QString srvIp = ui_->m_pLineEditHostname->text().trimmed();
-            if (srvIp.isEmpty() && ui_->m_pComboServerList->count() > 0) {
-                srvIp = ui_->m_pComboServerList->currentText().trimmed();
-            }
-            if (srvIp.contains(':')) {
-                srvIp = srvIp.section(':', 0, 0);
-            }
-            if (!srvIp.isEmpty()) {
-                m_pFileTransferService->connectToDevice(srvIp, 24802);
-            }
-        }
-        m_pFileTransferService->broadcastDiscovery();
-        ui_->m_pButtonFileManager->setVisible(true);
-        ui_->m_pButtonFileManager->setEnabled(true);
-        ui_->m_pButtonFileManager->setText("File Manager (File Share)");
-    }
-    adjustSize();
-}
-

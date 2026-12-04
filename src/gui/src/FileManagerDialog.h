@@ -1,79 +1,118 @@
+/*
+ * InputLeap -- mouse and keyboard sharing utility
+ * Copyright (C) 2026 dog-editor-inputleap contributors
+ *
+ * This package is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * found in the file LICENSE that should have accompanied this file.
+ */
+
 #pragma once
 
+#include <QByteArray>
 #include <QDialog>
-#include <QFileSystemModel>
-#include <QTableWidgetItem>
-#include <QTimer>
+#include <QFile>
 #include <QFileIconProvider>
-#include "FileTransferService.h"
+#include <QList>
+#include <QPair>
+#include <QString>
+#include <QTcpSocket>
+#include <QUdpSocket>
+#include <memory>
 
 namespace Ui {
 class FileManagerDialog;
 }
 
-namespace inputleap {
-
-class FileManagerDialog : public QDialog {
+class FileManagerDialog : public QDialog
+{
     Q_OBJECT
 
 public:
-    explicit FileManagerDialog(FileTransferService* service, QWidget* parent = nullptr);
-    virtual ~FileManagerDialog();
+    struct PeerInfo {
+        QString displayName;
+        QString host;
+        quint16 port;
+    };
 
-    void refreshDeviceList();
-    void selectDevice(const QString& host);
+    explicit FileManagerDialog(quint16 localServerPort, class FileShareServer* localServer, QWidget* parent = nullptr);
+    ~FileManagerDialog() override;
 
-protected:
-    void showEvent(QShowEvent* event) override;
+    void setKnownPeerHints(const QStringList& hostHints);
+
+public slots:
+    void refreshDevices();
 
 private slots:
-    void onDeviceSelected(int index);
-    void onRefreshDevicesClicked();
-    void onAddDeviceClicked();
+    void onDeviceSelectionChanged(int index);
+    void onDirectConnectClicked();
+    void onUdpReadyRead();
 
-    // Local site navigation
-    void onLocalNavigate();
     void onLocalUpClicked();
     void onLocalHomeClicked();
     void onLocalRefreshClicked();
+    void onLocalPathEntered();
     void onLocalItemDoubleClicked(int row, int column);
+    void onLocalSelectionChanged();
 
-    // Remote site navigation
-    void onRemoteNavigate();
     void onRemoteUpClicked();
     void onRemoteHomeClicked();
     void onRemoteRefreshClicked();
+    void onRemotePathEntered();
     void onRemoteItemDoubleClicked(int row, int column);
+    void onRemoteSelectionChanged();
 
-    // Transfer actions
     void onUploadClicked();
     void onDownloadClicked();
-    void onCancelTransferClicked();
+    void onCancelClicked();
 
-    // Service callbacks
-    void onDeviceConnected(const QString& name, const QString& ip);
-    void onDeviceDisconnected(const QString& name, const QString& ip);
-    void onDirectoryListed(const QString& host, const QString& path, const QString& parent, const QJsonArray& items);
-    void onTransferProgress(const QString& filename, qint64 bytesDone, qint64 totalBytes, double speedMBs);
-    void onTransferFinished(const QString& filename, bool success, const QString& message);
-    void onStatusMessage(const QString& message);
+    void onSocketConnected();
+    void onSocketDisconnected();
+    void onSocketReadyRead();
+    void onSocketBytesWritten(qint64 bytes);
+    void onSocketError();
 
 private:
-    void setupIcons();
-    void populateLocalDirectory(const QString& path);
-    void populateRemoteDirectory(const QJsonArray& items);
-    QString formatFileSize(qint64 bytes) const;
-    QString formatFileType(const QString& name, bool isDir) const;
+    enum class TransferMode {
+        None,
+        Uploading,
+        Downloading
+    };
 
-private:
-    Ui::FileManagerDialog* ui;
-    FileTransferService* m_service;
-    QFileIconProvider m_iconProvider;
+    void setupIconsAndTables();
+    void sendUdpProbes();
+    void probePeerViaTcp(const QString& host, quint16 port);
+    void loadLocalDirectory(const QString& path);
+    void requestRemoteDirectory(const QString& path);
+    void connectToPeer(const PeerInfo& peer);
+    void disconnectFromPeer();
+    void addOrSelectPeer(const QString& displayName, const QString& host, quint16 port, bool selectIt);
+    bool isLocalAddress(const QString& host) const;
+    void handleRemoteMessage(quint8 type, const QByteArray& payload);
+    void sendNextUploadChunk();
+    void finishTransfer(bool ok, const QString& statusMessage);
+    void updateTransferButtons();
 
-    QString m_currentLocalPath;
-    QString m_currentRemotePath;
-    QString m_remoteParentPath;
-    QString m_selectedDeviceIp;
+    std::unique_ptr<Ui::FileManagerDialog> ui_;
+    quint16 localServerPort_;
+    class FileShareServer* localServer_ = nullptr;
+    QStringList knownHostHints_;
+    QList<PeerInfo> peers_;
+
+    QUdpSocket udpSocket_;
+    QTcpSocket tcpSocket_;
+    QByteArray readBuffer_;
+
+    QFileIconProvider iconProvider_;
+    QString localCurrentPath_;
+    QString remoteCurrentPath_;
+    bool remoteConnected_ = false;
+    QString connectedPeerLabel_;
+
+    TransferMode transferMode_ = TransferMode::None;
+    QFile transferFile_;
+    qint64 transferTotalBytes_ = 0;
+    qint64 transferDoneBytes_ = 0;
+    QString activeTransferName_;
+    bool suppressComboSignal_ = false;
 };
-
-} // namespace inputleap

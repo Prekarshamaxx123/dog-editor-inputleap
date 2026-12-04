@@ -24,11 +24,8 @@
         <verstretch>0</verstretch>
        </sizepolicy>
       </property>
-      <property name="focusPolicy">
-       <enum>Qt::NoFocus</enum>
-      </property>
       <property name="title">
-       <string>Server (share this computer's mouse and keyboard):</string>
+       <string>Ser&amp;ver (share this computer's mouse and keyboard):</string>
       </property>
       <property name="checkable">
        <bool>true</bool>
@@ -141,11 +138,8 @@
         <verstretch>0</verstretch>
        </sizepolicy>
       </property>
-      <property name="focusPolicy">
-       <enum>Qt::NoFocus</enum>
-      </property>
       <property name="title">
-       <string>Client (use another computer's mouse and keyboard):</string>
+       <string>&amp;Client (use another computer's mouse and keyboard):</string>
       </property>
       <property name="checkable">
        <bool>true</bool>
@@ -313,29 +307,19 @@
     </item>
     <item>
      <widget class="QPushButton" name="m_pButtonFileManager">
-      <property name="sizePolicy">
-       <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
-        <horstretch>0</horstretch>
-        <verstretch>0</verstretch>
-       </sizepolicy>
-      </property>
       <property name="minimumSize">
        <size>
         <width>0</width>
-        <height>36</height>
+        <height>32</height>
        </size>
       </property>
       <property name="font">
        <font>
-        <pointsize>10</pointsize>
         <bold>true</bold>
        </font>
       </property>
       <property name="text">
-       <string>File Manager (File Share)</string>
-      </property>
-      <property name="toolTip">
-       <string>Open File Manager to transfer files and folders between connected devices</string>
+       <string>▶ File Manager (File Share)</string>
       </property>
      </widget>
     </item>

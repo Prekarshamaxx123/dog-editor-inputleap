@@ -1,605 +1,1004 @@
+/*
+ * InputLeap -- mouse and keyboard sharing utility
+ * Copyright (C) 2026 dog-editor-inputleap contributors
+ *
+ * This package is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * found in the file LICENSE that should have accompanied this file.
+ */
+
 #include "FileManagerDialog.h"
 #include "ui_FileManagerDialog.h"
+#include "FileShareProtocol.h"
+#include "FileShareServer.h"
 
-#include <QStyle>
+#include <QApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
-#include <QDateTime>
 #include <QHeaderView>
-#include <QMessageBox>
+#include <QHostAddress>
+#include <QHostInfo>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
+#include <QMimeDatabase>
+#include <QNetworkInterface>
+#include <QStyle>
+#include <QTableWidgetItem>
+#include <QTimer>
+#include <QtEndian>
 
-namespace inputleap {
+namespace {
+constexpr int COL_NAME = 0;
+constexpr int COL_SIZE = 1;
+constexpr int COL_TYPE = 2;
+constexpr int COL_MODIFIED = 3;
 
-FileManagerDialog::FileManagerDialog(FileTransferService* service, QWidget* parent)
-    : QDialog(parent)
-    , ui(new Ui::FileManagerDialog)
-    , m_service(service)
+constexpr int ROLE_IS_DIR = Qt::UserRole;
+constexpr int ROLE_FULL_PATH = Qt::UserRole + 1;
+constexpr int ROLE_RAW_SIZE = Qt::UserRole + 2;
+} // namespace
+
+FileManagerDialog::FileManagerDialog(quint16 localServerPort, FileShareServer* localServer, QWidget* parent)
+    : QDialog(parent, Qt::Window)
+    , ui_(std::make_unique<Ui::FileManagerDialog>())
+    , localServerPort_(localServerPort)
+    , localServer_(localServer)
 {
-    ui->setupUi(this);
+    ui_->setupUi(this);
+    setupIconsAndTables();
 
-    setAttribute(Qt::WA_OpaquePaintEvent, false);
-    setAutoFillBackground(true);
-    setStyleSheet("QDialog { background-color: rgb(35, 37, 46); }");
+    connect(ui_->m_pButtonRefreshDevices, &QPushButton::clicked, this, &FileManagerDialog::refreshDevices);
+    connect(ui_->m_pButtonDirectConnect, &QPushButton::clicked, this, &FileManagerDialog::onDirectConnectClicked);
+    connect(ui_->m_pComboDevices, QOverload<int>::of(&QComboBox::activated),
+            this, &FileManagerDialog::onDeviceSelectionChanged);
 
-    // Ensure layout gives all vertical space to the dual-pane splitter
-    ui->verticalLayout->setStretch(0, 0);
-    ui->verticalLayout->setStretch(1, 1);
-    ui->verticalLayout->setStretch(2, 0);
+    connect(ui_->m_pButtonLocalUp, &QPushButton::clicked, this, &FileManagerDialog::onLocalUpClicked);
+    connect(ui_->m_pButtonLocalHome, &QPushButton::clicked, this, &FileManagerDialog::onLocalHomeClicked);
+    connect(ui_->m_pButtonLocalRefresh, &QPushButton::clicked, this, &FileManagerDialog::onLocalRefreshClicked);
+    connect(ui_->m_pEditLocalPath, &QLineEdit::returnPressed, this, &FileManagerDialog::onLocalPathEntered);
+    connect(ui_->m_pTableLocal, &QTableWidget::cellDoubleClicked, this, &FileManagerDialog::onLocalItemDoubleClicked);
+    connect(ui_->m_pTableLocal, &QTableWidget::itemSelectionChanged, this, &FileManagerDialog::onLocalSelectionChanged);
 
-    // Balance the local and remote file panes
-    ui->splitter->setStretchFactor(0, 5);
-    ui->splitter->setStretchFactor(1, 0);
-    ui->splitter->setStretchFactor(2, 5);
+    connect(ui_->m_pButtonRemoteUp, &QPushButton::clicked, this, &FileManagerDialog::onRemoteUpClicked);
+    connect(ui_->m_pButtonRemoteHome, &QPushButton::clicked, this, &FileManagerDialog::onRemoteHomeClicked);
+    connect(ui_->m_pButtonRemoteRefresh, &QPushButton::clicked, this, &FileManagerDialog::onRemoteRefreshClicked);
+    connect(ui_->m_pEditRemotePath, &QLineEdit::returnPressed, this, &FileManagerDialog::onRemotePathEntered);
+    connect(ui_->m_pTableRemote, &QTableWidget::cellDoubleClicked, this, &FileManagerDialog::onRemoteItemDoubleClicked);
+    connect(ui_->m_pTableRemote, &QTableWidget::itemSelectionChanged, this, &FileManagerDialog::onRemoteSelectionChanged);
 
-    // Apply standard OS icons (zero emojis)
-    setupIcons();
+    connect(ui_->m_pButtonUpload, &QPushButton::clicked, this, &FileManagerDialog::onUploadClicked);
+    connect(ui_->m_pButtonDownload, &QPushButton::clicked, this, &FileManagerDialog::onDownloadClicked);
+    connect(ui_->m_pButtonCancel, &QPushButton::clicked, this, &FileManagerDialog::onCancelClicked);
+    connect(ui_->m_pButtonClose, &QPushButton::clicked, this, &QDialog::close);
 
-    // Configure table header formatting
-    ui->tableLocal->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    ui->tableLocal->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    ui->tableLocal->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    ui->tableLocal->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    connect(&udpSocket_, &QUdpSocket::readyRead, this, &FileManagerDialog::onUdpReadyRead);
+    udpSocket_.bind(QHostAddress::AnyIPv4, 0);
 
-    ui->tableRemote->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    ui->tableRemote->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    ui->tableRemote->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    ui->tableRemote->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    connect(&tcpSocket_, &QTcpSocket::connected, this, &FileManagerDialog::onSocketConnected);
+    connect(&tcpSocket_, &QTcpSocket::disconnected, this, &FileManagerDialog::onSocketDisconnected);
+    connect(&tcpSocket_, &QTcpSocket::readyRead, this, &FileManagerDialog::onSocketReadyRead);
+    connect(&tcpSocket_, &QTcpSocket::bytesWritten, this, &FileManagerDialog::onSocketBytesWritten);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    connect(&tcpSocket_, &QAbstractSocket::errorOccurred, this, &FileManagerDialog::onSocketError);
+#else
+    connect(&tcpSocket_, QOverload<QAbstractSocket::SocketError>::of(&QAbstractSocket::error),
+            this, &FileManagerDialog::onSocketError);
+#endif
 
-    // Initial local directory
-    m_currentLocalPath = QDir::homePath();
-    ui->editLocalPath->setText(m_currentLocalPath);
-    populateLocalDirectory(m_currentLocalPath);
-
-    // Connect UI signals
-    connect(ui->comboDevices, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &FileManagerDialog::onDeviceSelected);
-    connect(ui->btnRefreshDevices, &QPushButton::clicked, this, &FileManagerDialog::onRefreshDevicesClicked);
-    connect(ui->btnAddDevice, &QPushButton::clicked, this, &FileManagerDialog::onAddDeviceClicked);
-
-    // Local buttons
-    connect(ui->btnLocalUp, &QPushButton::clicked, this, &FileManagerDialog::onLocalUpClicked);
-    connect(ui->btnLocalHome, &QPushButton::clicked, this, &FileManagerDialog::onLocalHomeClicked);
-    connect(ui->btnLocalRefresh, &QPushButton::clicked, this, &FileManagerDialog::onLocalRefreshClicked);
-    connect(ui->editLocalPath, &QLineEdit::returnPressed, this, &FileManagerDialog::onLocalNavigate);
-    connect(ui->tableLocal, &QTableWidget::cellDoubleClicked, this, &FileManagerDialog::onLocalItemDoubleClicked);
-
-    // Remote buttons
-    connect(ui->btnRemoteUp, &QPushButton::clicked, this, &FileManagerDialog::onRemoteUpClicked);
-    connect(ui->btnRemoteHome, &QPushButton::clicked, this, &FileManagerDialog::onRemoteHomeClicked);
-    connect(ui->btnRemoteRefresh, &QPushButton::clicked, this, &FileManagerDialog::onRemoteRefreshClicked);
-    connect(ui->editRemotePath, &QLineEdit::returnPressed, this, &FileManagerDialog::onRemoteNavigate);
-    connect(ui->tableRemote, &QTableWidget::cellDoubleClicked, this, &FileManagerDialog::onRemoteItemDoubleClicked);
-
-    // Transfer actions
-    connect(ui->btnUpload, &QPushButton::clicked, this, &FileManagerDialog::onUploadClicked);
-    connect(ui->btnDownload, &QPushButton::clicked, this, &FileManagerDialog::onDownloadClicked);
-    connect(ui->btnCancelTransfer, &QPushButton::clicked, this, &FileManagerDialog::onCancelTransferClicked);
-    connect(ui->btnClose, &QPushButton::clicked, this, &QDialog::accept);
-
-    // Service signals
-    if (m_service) {
-        connect(m_service, &FileTransferService::deviceConnected, this, &FileManagerDialog::onDeviceConnected);
-        connect(m_service, &FileTransferService::deviceDisconnected, this, &FileManagerDialog::onDeviceDisconnected);
-        connect(m_service, &FileTransferService::directoryListed, this, &FileManagerDialog::onDirectoryListed);
-        connect(m_service, &FileTransferService::transferProgress, this, &FileManagerDialog::onTransferProgress);
-        connect(m_service, &FileTransferService::transferFinished, this, &FileManagerDialog::onTransferFinished);
-        connect(m_service, &FileTransferService::statusMessage, this, &FileManagerDialog::onStatusMessage);
-    }
+    loadLocalDirectory(QDir::homePath());
+    refreshDevices();
 }
 
 FileManagerDialog::~FileManagerDialog()
 {
-    delete ui;
-}
-
-void FileManagerDialog::setupIcons()
-{
-    // Apply proper Qt standard system icons without emojis
-    ui->btnLocalUp->setIcon(style()->standardIcon(QStyle::SP_ArrowUp));
-    ui->btnLocalHome->setIcon(style()->standardIcon(QStyle::SP_DirHomeIcon));
-    ui->btnLocalRefresh->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
-
-    ui->btnRemoteUp->setIcon(style()->standardIcon(QStyle::SP_ArrowUp));
-    ui->btnRemoteHome->setIcon(style()->standardIcon(QStyle::SP_DirHomeIcon));
-    ui->btnRemoteRefresh->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
-
-    ui->btnUpload->setIcon(style()->standardIcon(QStyle::SP_ArrowRight));
-    ui->btnDownload->setIcon(style()->standardIcon(QStyle::SP_ArrowLeft));
-
-    ui->btnRefreshDevices->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
-    ui->btnAddDevice->setIcon(style()->standardIcon(QStyle::SP_ComputerIcon));
-    ui->btnCancelTransfer->setIcon(style()->standardIcon(QStyle::SP_DialogCancelButton));
-    ui->btnClose->setIcon(style()->standardIcon(QStyle::SP_DialogCloseButton));
-}
-
-void FileManagerDialog::showEvent(QShowEvent* event)
-{
-    QDialog::showEvent(event);
-    if (m_service) {
-        m_service->broadcastDiscovery();
+    if (transferMode_ != TransferMode::None) {
+        onCancelClicked();
     }
-    refreshDeviceList();
-    populateLocalDirectory(m_currentLocalPath);
+    disconnectFromPeer();
 }
 
-void FileManagerDialog::refreshDeviceList()
+void FileManagerDialog::setupIconsAndTables()
 {
-    ui->comboDevices->blockSignals(true);
-    ui->comboDevices->clear();
+    QStyle* style = QApplication::style();
+    ui_->m_pButtonRefreshDevices->setIcon(style->standardIcon(QStyle::SP_BrowserReload));
+    ui_->m_pButtonDirectConnect->setIcon(style->standardIcon(QStyle::SP_ComputerIcon));
 
-    if (!m_service) {
-        ui->comboDevices->blockSignals(false);
-        return;
+    ui_->m_pButtonLocalUp->setIcon(style->standardIcon(QStyle::SP_ArrowUp));
+    ui_->m_pButtonLocalHome->setIcon(style->standardIcon(QStyle::SP_DirHomeIcon));
+    ui_->m_pButtonLocalRefresh->setIcon(style->standardIcon(QStyle::SP_BrowserReload));
+
+    ui_->m_pButtonRemoteUp->setIcon(style->standardIcon(QStyle::SP_ArrowUp));
+    ui_->m_pButtonRemoteHome->setIcon(style->standardIcon(QStyle::SP_DirHomeIcon));
+    ui_->m_pButtonRemoteRefresh->setIcon(style->standardIcon(QStyle::SP_BrowserReload));
+
+    ui_->m_pButtonUpload->setIcon(style->standardIcon(QStyle::SP_ArrowRight));
+    ui_->m_pButtonDownload->setIcon(style->standardIcon(QStyle::SP_ArrowLeft));
+    ui_->m_pButtonCancel->setIcon(style->standardIcon(QStyle::SP_DialogCancelButton));
+    ui_->m_pButtonClose->setIcon(style->standardIcon(QStyle::SP_DialogCloseButton));
+
+    auto configureTable = [](QTableWidget* table) {
+        table->verticalHeader()->setVisible(true);
+        table->verticalHeader()->setDefaultSectionSize(24);
+        table->horizontalHeader()->setStretchLastSection(true);
+        table->setColumnWidth(COL_NAME, 160);
+        table->setColumnWidth(COL_SIZE, 80);
+        table->setColumnWidth(COL_TYPE, 100);
+        table->setAlternatingRowColors(false);
+    };
+
+    configureTable(ui_->m_pTableLocal);
+    configureTable(ui_->m_pTableRemote);
+}
+
+void FileManagerDialog::setKnownPeerHints(const QStringList& hostHints)
+{
+    knownHostHints_ = hostHints;
+}
+
+bool FileManagerDialog::isLocalAddress(const QString& host) const
+{
+    const QHostAddress addr(host);
+    if (addr.isLoopback()) {
+        return true;
+    }
+    const QList<QHostAddress> locals = QNetworkInterface::allAddresses();
+    for (const QHostAddress& local : locals) {
+        if (local == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FileManagerDialog::refreshDevices()
+{
+    const int curIdx = ui_->m_pComboDevices->currentIndex();
+    const QString prevKey = (curIdx >= 1 && (curIdx - 1) < peers_.size())
+                                ? QString("%1:%2")
+                                      .arg(peers_[curIdx - 1].host)
+                                      .arg(peers_[curIdx - 1].port)
+                                : QString();
+
+    suppressComboSignal_ = true;
+    ui_->m_pComboDevices->clear();
+    ui_->m_pComboDevices->addItem(tr("-- Select Device --"));
+    peers_.clear();
+    suppressComboSignal_ = false;
+
+    if (!prevKey.isEmpty() && remoteConnected_ && !connectedPeerLabel_.isEmpty()) {
+        const QStringList parts = prevKey.split(':');
+        if (parts.size() == 2) {
+            suppressComboSignal_ = true;
+            peers_.append(PeerInfo{connectedPeerLabel_, parts[0], static_cast<quint16>(parts[1].toUShort())});
+            ui_->m_pComboDevices->addItem(connectedPeerLabel_);
+            ui_->m_pComboDevices->setCurrentIndex(1);
+            suppressComboSignal_ = false;
+        }
     }
 
-    QList<DeviceInfo> devs = m_service->getConnectedDevices();
-    QSet<QString> seenIps;
-    for (const auto& dev : devs) {
-        if (seenIps.contains(dev.ip)) {
+    // 1. Add peers registered on our local FileShareServer (e.g. up to 10+ connected clients)
+    if (localServer_) {
+        const auto regPeers = localServer_->registeredPeers();
+        for (const auto& rp : regPeers) {
+            if (isLocalAddress(rp.host)) {
+                continue;
+            }
+            const QString label = rp.screenName.isEmpty()
+                                      ? QString("%1:%2").arg(rp.host).arg(rp.port)
+                                      : QString("%1 (%2:%3)").arg(rp.screenName, rp.host).arg(rp.port);
+            addOrSelectPeer(label, rp.host, rp.port, false);
+        }
+    }
+
+    // 2. Send UDP LAN broadcast probes (immediately and once more after 350ms)
+    sendUdpProbes();
+    QTimer::singleShot(350, this, [this]() { sendUdpProbes(); });
+
+    // 3. Direct TCP probe + GetPeers for known InputLeap server/client hints (works even when UDP broadcast is blocked)
+    for (const QString& hint : knownHostHints_) {
+        const QString trimmed = hint.trimmed();
+        if (trimmed.isEmpty()) {
             continue;
         }
-        seenIps.insert(dev.ip);
-        QString label = QString("%1 (%2)").arg(dev.name).arg(dev.ip);
-        ui->comboDevices->addItem(label, dev.ip);
-    }
-
-    ui->comboDevices->blockSignals(false);
-
-    if (ui->comboDevices->count() > 0) {
-        ui->lblConnectionStatus->setText(QString("Connected (%1 device%2)")
-            .arg(ui->comboDevices->count())
-            .arg(ui->comboDevices->count() > 1 ? "s" : ""));
-        ui->btnUpload->setEnabled(true);
-        ui->btnDownload->setEnabled(true);
-        onDeviceSelected(0);
-    } else {
-        ui->lblConnectionStatus->setText("No remote devices connected");
-        ui->btnUpload->setEnabled(false);
-        ui->btnDownload->setEnabled(false);
-        ui->tableRemote->setRowCount(0);
-        ui->lblRemoteSummary->setText("0 files and 0 directories");
-    }
-}
-
-void FileManagerDialog::selectDevice(const QString& host)
-{
-    for (int i = 0; i < ui->comboDevices->count(); ++i) {
-        if (ui->comboDevices->itemData(i).toString() == host) {
-            ui->comboDevices->setCurrentIndex(i);
-            onDeviceSelected(i);
-            break;
-        }
-    }
-}
-
-void FileManagerDialog::onDeviceSelected(int index)
-{
-    if (index < 0 || index >= ui->comboDevices->count()) {
-        m_selectedDeviceIp.clear();
-        return;
-    }
-
-    m_selectedDeviceIp = ui->comboDevices->itemData(index).toString();
-    if (m_service && !m_selectedDeviceIp.isEmpty()) {
-        ui->lblTransferStatus->setText("Fetching remote directory...");
-        m_service->listRemoteDirectory(m_selectedDeviceIp, "~");
-    }
-}
-
-void FileManagerDialog::onRefreshDevicesClicked()
-{
-    ui->lblTransferStatus->setText("Discovering remote devices...");
-    if (m_service) {
-        m_service->broadcastDiscovery();
-    }
-    refreshDeviceList();
-    QTimer::singleShot(350, this, [this]() {
-        refreshDeviceList();
-        ui->lblTransferStatus->setText("Ready");
-    });
-}
-
-void FileManagerDialog::onAddDeviceClicked()
-{
-    bool ok = false;
-    QString ip = QInputDialog::getText(this, tr("Direct Connect"),
-                                       tr("Enter Remote IP Address (e.g. 192.168.8.194):"),
-                                       QLineEdit::Normal, QString(), &ok);
-    if (ok && !ip.trimmed().isEmpty()) {
-        QString clean = ip.trimmed();
-        if (clean.contains(':')) {
-            clean = clean.section(':', 0, 0);
-        }
-        if (m_service) {
-            ui->lblTransferStatus->setText(QString("Connecting to %1...").arg(clean));
-            m_service->connectToDevice(clean, 24802);
-            QTimer::singleShot(500, this, [this]() {
-                refreshDeviceList();
-                ui->lblTransferStatus->setText("Ready");
+        QHostAddress addr(trimmed);
+        if (!addr.isNull()) {
+            probePeerViaTcp(addr.toString(), fileshare::DEFAULT_TCP_PORT);
+        } else {
+            QHostInfo::lookupHost(trimmed, this, [this](const QHostInfo& info) {
+                for (const QHostAddress& a : info.addresses()) {
+                    if (a.protocol() == QAbstractSocket::IPv4Protocol) {
+                        probePeerViaTcp(a.toString(), fileshare::DEFAULT_TCP_PORT);
+                        break;
+                    }
+                }
             });
         }
     }
 }
 
-void FileManagerDialog::onDeviceConnected(const QString&, const QString&)
+void FileManagerDialog::sendUdpProbes()
 {
-    refreshDeviceList();
+    const QByteArray probe = QByteArray(fileshare::DISCOVER_PREFIX) + "probe";
+
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface& iface : ifaces) {
+        if (!(iface.flags() & QNetworkInterface::IsUp) ||
+            (iface.flags() & QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+        for (const QNetworkAddressEntry& entry : iface.addressEntries()) {
+            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.broadcast().isNull()) {
+                udpSocket_.writeDatagram(probe, entry.broadcast(), fileshare::DEFAULT_UDP_PORT);
+            }
+        }
+    }
+    udpSocket_.writeDatagram(probe, QHostAddress::Broadcast, fileshare::DEFAULT_UDP_PORT);
+
+    for (const QString& hint : knownHostHints_) {
+        const QString trimmed = hint.trimmed();
+        if (!trimmed.isEmpty()) {
+            QHostAddress addr(trimmed);
+            if (!addr.isNull()) {
+                udpSocket_.writeDatagram(probe, addr, fileshare::DEFAULT_UDP_PORT);
+            }
+        }
+    }
 }
 
-void FileManagerDialog::onDeviceDisconnected(const QString&, const QString&)
+void FileManagerDialog::probePeerViaTcp(const QString& host, quint16 port)
 {
-    refreshDeviceList();
-}
-
-// ======================== LOCAL SITE ========================
-
-void FileManagerDialog::populateLocalDirectory(const QString& path)
-{
-    QDir dir(path);
-    if (!dir.exists()) {
+    if (isLocalAddress(host) && port == localServerPort_) {
         return;
     }
 
-    m_currentLocalPath = dir.canonicalPath().isEmpty() ? dir.absolutePath() : dir.canonicalPath();
-    ui->editLocalPath->setText(m_currentLocalPath);
+    auto* probeSock = new QTcpSocket(this);
+    auto* buf = new QByteArray();
 
-    QFileInfoList list = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::DirsFirst | QDir::Name);
+    QTimer::singleShot(2500, probeSock, [probeSock, buf]() {
+        probeSock->abort();
+        probeSock->deleteLater();
+        delete buf;
+    });
 
-    ui->tableLocal->setSortingEnabled(false);
-    ui->tableLocal->setRowCount(0);
+    connect(probeSock, &QTcpSocket::connected, this, [this, probeSock]() {
+        if (localServer_) {
+            QJsonObject reg;
+            reg["screenName"] = localServer_->screenName();
+            reg["tcpPort"] = static_cast<int>(localServer_->tcpPort());
+            probeSock->write(fileshare::packMessage(
+                fileshare::MsgType::RegisterPeer, QJsonDocument(reg).toJson(QJsonDocument::Compact)));
+        }
+        probeSock->write(fileshare::packMessage(fileshare::MsgType::GetPeers));
+    });
 
-    int fileCount = 0;
-    int dirCount = 0;
-    qint64 totalBytes = 0;
+    connect(probeSock, &QTcpSocket::readyRead, this, [this, probeSock, buf, host, port]() {
+        buf->append(probeSock->readAll());
+        while (buf->size() >= 4) {
+            const quint32 payloadLen = qFromBigEndian<quint32>(
+                reinterpret_cast<const uchar*>(buf->constData()));
+            if (payloadLen == 0 || payloadLen > 16 * 1024 * 1024) {
+                probeSock->abort();
+                return;
+            }
+            if (buf->size() < static_cast<int>(4 + payloadLen)) {
+                break;
+            }
+            const quint8 type = static_cast<quint8>((*buf)[4]);
+            const QByteArray payload = buf->mid(5, static_cast<int>(payloadLen) - 1);
+            buf->remove(0, static_cast<int>(4 + payloadLen));
 
-    for (const QFileInfo& fi : list) {
-        int row = ui->tableLocal->rowCount();
-        ui->tableLocal->insertRow(row);
+            if (static_cast<fileshare::MsgType>(type) == fileshare::MsgType::PeersResp) {
+                const QJsonObject resp = QJsonDocument::fromJson(payload).object();
+                const QString serverName = resp["screenName"].toString();
+                const quint16 serverPort = static_cast<quint16>(resp["tcpPort"].toInt(port));
+                const QString serverLabel = serverName.isEmpty()
+                                                ? QString("%1:%2").arg(host).arg(serverPort)
+                                                : QString("%1 (%2:%3)").arg(serverName, host).arg(serverPort);
+                addOrSelectPeer(serverLabel, host, serverPort, false);
 
-        // Column 0: Filename + Icon
-        QTableWidgetItem* nameItem = new QTableWidgetItem(fi.fileName());
-        nameItem->setIcon(m_iconProvider.icon(fi));
-        nameItem->setData(Qt::UserRole, fi.absoluteFilePath());
-        nameItem->setData(Qt::UserRole + 1, fi.isDir());
-        ui->tableLocal->setItem(row, 0, nameItem);
+                const QJsonArray arr = resp["peers"].toArray();
+                for (const QJsonValue& val : arr) {
+                    const QJsonObject o = val.toObject();
+                    const QString pHost = o["host"].toString();
+                    const quint16 pPort = static_cast<quint16>(o["port"].toInt(fileshare::DEFAULT_TCP_PORT));
+                    const QString pName = o["screenName"].toString();
+                    if (pHost.isEmpty() || isLocalAddress(pHost)) {
+                        continue;
+                    }
+                    const QString pLabel = pName.isEmpty()
+                                               ? QString("%1:%2").arg(pHost).arg(pPort)
+                                               : QString("%1 (%2:%3)").arg(pName, pHost).arg(pPort);
+                    addOrSelectPeer(pLabel, pHost, pPort, false);
+                }
 
-        // Column 1: Filesize
-        QString sizeStr = fi.isDir() ? "" : formatFileSize(fi.size());
-        QTableWidgetItem* sizeItem = new QTableWidgetItem(sizeStr);
-        sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        ui->tableLocal->setItem(row, 1, sizeItem);
+                probeSock->disconnectFromHost();
+            }
+        }
+    });
 
-        // Column 2: Filetype
-        QTableWidgetItem* typeItem = new QTableWidgetItem(formatFileType(fi.fileName(), fi.isDir()));
-        ui->tableLocal->setItem(row, 2, typeItem);
+    connect(probeSock, &QTcpSocket::disconnected, probeSock, [probeSock, buf]() {
+        probeSock->deleteLater();
+        delete buf;
+    });
 
-        // Column 3: Last modified
-        QTableWidgetItem* dateItem = new QTableWidgetItem(fi.lastModified().toString("yyyy-MM-dd hh:mm"));
-        ui->tableLocal->setItem(row, 3, dateItem);
+    probeSock->connectToHost(host, port);
+}
 
-        if (fi.isDir()) {
-            dirCount++;
-        } else {
-            fileCount++;
-            totalBytes += fi.size();
+void FileManagerDialog::onUdpReadyRead()
+{
+    while (udpSocket_.hasPendingDatagrams()) {
+        QByteArray datagram;
+        datagram.resize(static_cast<int>(udpSocket_.pendingDatagramSize()));
+        QHostAddress senderAddr;
+        quint16 senderPort = 0;
+        udpSocket_.readDatagram(datagram.data(), datagram.size(), &senderAddr, &senderPort);
+
+        const QString msg = QString::fromUtf8(datagram);
+        if (!msg.startsWith(QLatin1String(fileshare::HERE_PREFIX))) {
+            continue;
+        }
+
+        const QString body = msg.mid(static_cast<int>(strlen(fileshare::HERE_PREFIX)));
+        const QStringList parts = body.split('|');
+        if (parts.size() < 2) {
+            continue;
+        }
+
+        const QString screenName = parts[0];
+        const quint16 tcpPort = static_cast<quint16>(parts[1].toUShort());
+        const QString ip = QHostAddress(senderAddr.toIPv4Address()).toString();
+
+        if (isLocalAddress(ip)) {
+            continue;
+        }
+
+        const QString label = screenName.isEmpty()
+                                  ? QString("%1:%2").arg(ip).arg(tcpPort)
+                                  : QString("%1 (%2:%3)").arg(screenName, ip).arg(tcpPort);
+        addOrSelectPeer(label, ip, tcpPort, false);
+    }
+}
+
+void FileManagerDialog::addOrSelectPeer(const QString& displayName, const QString& host, quint16 port, bool selectIt)
+{
+    int existingIdx = -1;
+    for (int i = 0; i < peers_.size(); ++i) {
+        if (peers_[i].host == host && peers_[i].port == port) {
+            existingIdx = i;
+            break;
         }
     }
 
-    ui->tableLocal->setSortingEnabled(true);
-    ui->lblLocalSummary->setText(QString("%1 files and %2 directories. Total size: %3")
-        .arg(fileCount)
-        .arg(dirCount)
-        .arg(formatFileSize(totalBytes)));
+    suppressComboSignal_ = true;
+    if (existingIdx < 0) {
+        peers_.append(PeerInfo{displayName, host, port});
+        ui_->m_pComboDevices->addItem(displayName);
+        existingIdx = peers_.size() - 1;
+    } else {
+        peers_[existingIdx].displayName = displayName;
+        ui_->m_pComboDevices->setItemText(existingIdx + 1, displayName);
+    }
+    if (selectIt) {
+        ui_->m_pComboDevices->setCurrentIndex(existingIdx + 1);
+    }
+    suppressComboSignal_ = false;
+
+    if (selectIt && existingIdx >= 0) {
+        connectToPeer(peers_[existingIdx]);
+    }
 }
 
-void FileManagerDialog::onLocalNavigate()
+void FileManagerDialog::onDeviceSelectionChanged(int index)
 {
-    QString entered = ui->editLocalPath->text().trimmed();
-    if (QDir(entered).exists()) {
-        populateLocalDirectory(entered);
-    } else {
-        ui->editLocalPath->setText(m_currentLocalPath);
+    if (suppressComboSignal_) {
+        return;
     }
+    const int peerIdx = index - 1;
+    if (peerIdx < 0 || peerIdx >= peers_.size()) {
+        disconnectFromPeer();
+        return;
+    }
+    connectToPeer(peers_[peerIdx]);
+}
+
+void FileManagerDialog::onDirectConnectClicked()
+{
+    bool ok = false;
+    const QString input = QInputDialog::getText(
+        this,
+        tr("Direct Connect"),
+        tr("Enter remote device IP (or IP:port):"),
+        QLineEdit::Normal,
+        QString(),
+        &ok);
+    if (!ok || input.trimmed().isEmpty()) {
+        return;
+    }
+
+    QString host = input.trimmed();
+    quint16 port = fileshare::DEFAULT_TCP_PORT;
+    const int colonIdx = host.lastIndexOf(':');
+    if (colonIdx > 0) {
+        bool portOk = false;
+        const quint16 parsedPort = static_cast<quint16>(host.mid(colonIdx + 1).toUShort(&portOk));
+        if (portOk && parsedPort > 0) {
+            port = parsedPort;
+            host = host.left(colonIdx).trimmed();
+        }
+    }
+
+    const QString label = QString("%1:%2").arg(host).arg(port);
+    addOrSelectPeer(label, host, port, true);
+}
+
+void FileManagerDialog::connectToPeer(const PeerInfo& peer)
+{
+    if (transferMode_ != TransferMode::None) {
+        onCancelClicked();
+    }
+    disconnectFromPeer();
+
+    connectedPeerLabel_ = peer.displayName;
+    ui_->m_pLabelDeviceStatus->setText(tr("Connecting to %1...").arg(peer.host));
+    tcpSocket_.connectToHost(peer.host, peer.port);
+}
+
+void FileManagerDialog::disconnectFromPeer()
+{
+    remoteConnected_ = false;
+    readBuffer_.clear();
+    if (tcpSocket_.state() != QAbstractSocket::UnconnectedState) {
+        tcpSocket_.abort();
+    }
+    ui_->m_pTableRemote->setRowCount(0);
+    ui_->m_pEditRemotePath->clear();
+    remoteCurrentPath_.clear();
+    ui_->m_pLabelRemoteSummary->setText(tr("0 files and 0 directories"));
+    ui_->m_pLabelDeviceStatus->setText(tr("No remote devices connected"));
+    updateTransferButtons();
+}
+
+void FileManagerDialog::onSocketConnected()
+{
+    remoteConnected_ = true;
+    ui_->m_pLabelDeviceStatus->setText(tr("Connected: %1").arg(connectedPeerLabel_));
+    ui_->m_pLabelTransferStatus->setText(tr("Ready"));
+    requestRemoteDirectory(QString());
+    updateTransferButtons();
+}
+
+void FileManagerDialog::onSocketDisconnected()
+{
+    if (transferMode_ != TransferMode::None) {
+        finishTransfer(false, tr("Disconnected during transfer"));
+    }
+    remoteConnected_ = false;
+    ui_->m_pLabelDeviceStatus->setText(tr("No remote devices connected"));
+    updateTransferButtons();
+}
+
+void FileManagerDialog::onSocketError()
+{
+    if (transferMode_ != TransferMode::None) {
+        finishTransfer(false, tr("Error: %1").arg(tcpSocket_.errorString()));
+    } else {
+        ui_->m_pLabelDeviceStatus->setText(tr("Connection failed: %1").arg(tcpSocket_.errorString()));
+    }
+    remoteConnected_ = false;
+    updateTransferButtons();
+}
+
+void FileManagerDialog::loadLocalDirectory(const QString& path)
+{
+    QDir dir(path.isEmpty() ? QDir::homePath() : path);
+    if (!dir.exists()) {
+        ui_->m_pLabelTransferStatus->setText(tr("Local path not found: %1").arg(path));
+        return;
+    }
+
+    localCurrentPath_ = dir.absolutePath();
+    ui_->m_pEditLocalPath->setText(localCurrentPath_);
+
+    const QFileInfoList entries = dir.entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot,
+        QDir::DirsFirst | QDir::IgnoreCase | QDir::Name);
+
+    ui_->m_pTableLocal->setRowCount(0);
+    ui_->m_pTableLocal->setRowCount(entries.size());
+
+    QMimeDatabase mimeDb;
+    int fileCount = 0;
+    int dirCount = 0;
+    qint64 totalSize = 0;
+
+    for (int row = 0; row < entries.size(); ++row) {
+        const QFileInfo& fi = entries[row];
+        const bool isDir = fi.isDir();
+        if (isDir) {
+            ++dirCount;
+        } else {
+            ++fileCount;
+            totalSize += fi.size();
+        }
+
+        auto* nameItem = new QTableWidgetItem(
+            iconProvider_.icon(isDir ? QFileIconProvider::Folder : QFileIconProvider::File),
+            fi.fileName());
+        nameItem->setData(ROLE_IS_DIR, isDir);
+        nameItem->setData(ROLE_FULL_PATH, fi.absoluteFilePath());
+        nameItem->setData(ROLE_RAW_SIZE, isDir ? 0 : fi.size());
+
+        auto* sizeItem = new QTableWidgetItem(isDir ? QString() : fileshare::formatSize(fi.size()));
+        sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+        QString typeStr;
+        if (isDir) {
+            typeStr = tr("File folder");
+        } else {
+            typeStr = mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchExtension).comment();
+            if (typeStr.isEmpty()) {
+                typeStr = tr("File");
+            }
+        }
+        auto* typeItem = new QTableWidgetItem(typeStr);
+        auto* modItem = new QTableWidgetItem(fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+
+        ui_->m_pTableLocal->setItem(row, COL_NAME, nameItem);
+        ui_->m_pTableLocal->setItem(row, COL_SIZE, sizeItem);
+        ui_->m_pTableLocal->setItem(row, COL_TYPE, typeItem);
+        ui_->m_pTableLocal->setItem(row, COL_MODIFIED, modItem);
+    }
+
+    ui_->m_pLabelLocalSummary->setText(
+        tr("%1 files and %2 directories. Total size: %3")
+            .arg(fileCount)
+            .arg(dirCount)
+            .arg(fileshare::formatSize(totalSize)));
+    updateTransferButtons();
+}
+
+void FileManagerDialog::requestRemoteDirectory(const QString& path)
+{
+    if (!remoteConnected_ || tcpSocket_.state() != QAbstractSocket::ConnectedState) {
+        return;
+    }
+    tcpSocket_.write(fileshare::packMessage(fileshare::MsgType::ListReq, path.toUtf8()));
 }
 
 void FileManagerDialog::onLocalUpClicked()
 {
-    QDir dir(m_currentLocalPath);
+    QDir dir(localCurrentPath_);
     if (dir.cdUp()) {
-        populateLocalDirectory(dir.absolutePath());
+        loadLocalDirectory(dir.absolutePath());
     }
 }
 
 void FileManagerDialog::onLocalHomeClicked()
 {
-    populateLocalDirectory(QDir::homePath());
+    loadLocalDirectory(QDir::homePath());
 }
 
 void FileManagerDialog::onLocalRefreshClicked()
 {
-    populateLocalDirectory(m_currentLocalPath);
+    loadLocalDirectory(localCurrentPath_);
 }
 
-void FileManagerDialog::onLocalItemDoubleClicked(int row, int)
+void FileManagerDialog::onLocalPathEntered()
 {
-    QTableWidgetItem* item = ui->tableLocal->item(row, 0);
-    if (!item) return;
+    loadLocalDirectory(ui_->m_pEditLocalPath->text().trimmed());
+}
 
-    bool isDir = item->data(Qt::UserRole + 1).toBool();
-    QString path = item->data(Qt::UserRole).toString();
-
-    if (isDir) {
-        populateLocalDirectory(path);
-    } else {
-        // Double clicking a file triggers upload
-        onUploadClicked();
+void FileManagerDialog::onLocalItemDoubleClicked(int row, int /*column*/)
+{
+    QTableWidgetItem* item = ui_->m_pTableLocal->item(row, COL_NAME);
+    if (!item) {
+        return;
+    }
+    if (item->data(ROLE_IS_DIR).toBool()) {
+        loadLocalDirectory(item->data(ROLE_FULL_PATH).toString());
     }
 }
 
-// ======================== REMOTE SITE ========================
-
-void FileManagerDialog::populateRemoteDirectory(const QJsonArray& items)
+void FileManagerDialog::onLocalSelectionChanged()
 {
-    ui->tableRemote->setSortingEnabled(false);
-    ui->tableRemote->setRowCount(0);
-
-    int fileCount = 0;
-    int dirCount = 0;
-    qint64 totalBytes = 0;
-
-    for (const QJsonValue& val : items) {
-        QJsonObject obj = val.toObject();
-        QString name = obj.value("name").toString();
-        bool isDir = obj.value("is_dir").toBool();
-        qint64 size = obj.value("size").toInteger();
-        qint64 mtime = obj.value("mtime").toInteger();
-
-        int row = ui->tableRemote->rowCount();
-        ui->tableRemote->insertRow(row);
-
-        // Column 0: Filename + Icon
-        QTableWidgetItem* nameItem = new QTableWidgetItem(name);
-        nameItem->setIcon(style()->standardIcon(isDir ? QStyle::SP_DirIcon : QStyle::SP_FileIcon));
-        nameItem->setData(Qt::UserRole, name);
-        nameItem->setData(Qt::UserRole + 1, isDir);
-        ui->tableRemote->setItem(row, 0, nameItem);
-
-        // Column 1: Filesize
-        QString sizeStr = isDir ? "" : formatFileSize(size);
-        QTableWidgetItem* sizeItem = new QTableWidgetItem(sizeStr);
-        sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        ui->tableRemote->setItem(row, 1, sizeItem);
-
-        // Column 2: Filetype
-        QTableWidgetItem* typeItem = new QTableWidgetItem(formatFileType(name, isDir));
-        ui->tableRemote->setItem(row, 2, typeItem);
-
-        // Column 3: Last modified
-        QDateTime dt = QDateTime::fromSecsSinceEpoch(mtime);
-        QTableWidgetItem* dateItem = new QTableWidgetItem(dt.toString("yyyy-MM-dd hh:mm"));
-        ui->tableRemote->setItem(row, 3, dateItem);
-
-        if (isDir) {
-            dirCount++;
-        } else {
-            fileCount++;
-            totalBytes += size;
-        }
-    }
-
-    ui->tableRemote->setSortingEnabled(true);
-    ui->lblRemoteSummary->setText(QString("%1 files and %2 directories. Total size: %3")
-        .arg(fileCount)
-        .arg(dirCount)
-        .arg(formatFileSize(totalBytes)));
-    ui->lblTransferStatus->setText("Ready");
-    ui->tableRemote->viewport()->update();
-    QCoreApplication::processEvents();
-}
-
-void FileManagerDialog::onDirectoryListed(const QString& host, const QString& path, const QString& parent, const QJsonArray& items)
-{
-    QString cleanHost = host;
-    if (cleanHost.startsWith("::ffff:")) cleanHost = cleanHost.mid(7);
-    QString cleanSelected = m_selectedDeviceIp;
-    if (cleanSelected.startsWith("::ffff:")) cleanSelected = cleanSelected.mid(7);
-
-    if (!cleanSelected.isEmpty() && !cleanHost.isEmpty() && cleanHost != cleanSelected) {
-        bool match = false;
-        if (m_service) {
-            for (const auto& dev : m_service->getConnectedDevices()) {
-                if ((dev.ip == cleanHost || dev.name == host) && (dev.ip == cleanSelected || dev.name == cleanSelected)) {
-                    match = true;
-                    break;
-                }
-            }
-        }
-        if (!match) return;
-    }
-
-    m_currentRemotePath = path;
-    m_remoteParentPath = parent;
-    ui->editRemotePath->setText(m_currentRemotePath);
-    populateRemoteDirectory(items);
-}
-
-void FileManagerDialog::onRemoteNavigate()
-{
-    QString entered = ui->editRemotePath->text().trimmed();
-    if (m_service && !m_selectedDeviceIp.isEmpty() && !entered.isEmpty()) {
-        ui->lblTransferStatus->setText("Loading remote folder...");
-        m_service->listRemoteDirectory(m_selectedDeviceIp, entered);
-    }
+    updateTransferButtons();
 }
 
 void FileManagerDialog::onRemoteUpClicked()
 {
-    if (m_service && !m_selectedDeviceIp.isEmpty() && !m_remoteParentPath.isEmpty()) {
-        ui->lblTransferStatus->setText("Loading remote folder...");
-        m_service->listRemoteDirectory(m_selectedDeviceIp, m_remoteParentPath);
+    if (!remoteConnected_ || remoteCurrentPath_.isEmpty()) {
+        return;
+    }
+    QString path = remoteCurrentPath_;
+    while (path.endsWith('/') && path.size() > 1) {
+        path.chop(1);
+    }
+    const int slash = path.lastIndexOf('/');
+    const int backslash = path.lastIndexOf('\\');
+    const int sep = qMax(slash, backslash);
+    if (sep > 0) {
+        requestRemoteDirectory(path.left(sep));
+    } else if (sep == 0) {
+        requestRemoteDirectory(QStringLiteral("/"));
     }
 }
 
 void FileManagerDialog::onRemoteHomeClicked()
 {
-    if (m_service && !m_selectedDeviceIp.isEmpty()) {
-        ui->lblTransferStatus->setText("Loading remote folder...");
-        m_service->listRemoteDirectory(m_selectedDeviceIp, "~");
-    }
+    requestRemoteDirectory(QString());
 }
 
 void FileManagerDialog::onRemoteRefreshClicked()
 {
-    if (m_service && !m_selectedDeviceIp.isEmpty()) {
-        m_service->listRemoteDirectory(m_selectedDeviceIp, m_currentRemotePath);
-    }
+    requestRemoteDirectory(remoteCurrentPath_);
 }
 
-void FileManagerDialog::onRemoteItemDoubleClicked(int row, int)
+void FileManagerDialog::onRemotePathEntered()
 {
-    QTableWidgetItem* item = ui->tableRemote->item(row, 0);
-    if (!item) return;
+    requestRemoteDirectory(ui_->m_pEditRemotePath->text().trimmed());
+}
 
-    bool isDir = item->data(Qt::UserRole + 1).toBool();
-    QString name = item->data(Qt::UserRole).toString();
-
-    if (isDir) {
-        QString nextPath = m_currentRemotePath.endsWith("/") ? (m_currentRemotePath + name) : (m_currentRemotePath + "/" + name);
-        if (m_service && !m_selectedDeviceIp.isEmpty()) {
-            m_service->listRemoteDirectory(m_selectedDeviceIp, nextPath);
-        }
-    } else {
-        // Double clicking a remote file triggers download
-        onDownloadClicked();
+void FileManagerDialog::onRemoteItemDoubleClicked(int row, int /*column*/)
+{
+    QTableWidgetItem* item = ui_->m_pTableRemote->item(row, COL_NAME);
+    if (!item) {
+        return;
+    }
+    if (item->data(ROLE_IS_DIR).toBool()) {
+        requestRemoteDirectory(item->data(ROLE_FULL_PATH).toString());
     }
 }
 
-// ======================== TRANSFERS ========================
+void FileManagerDialog::onRemoteSelectionChanged()
+{
+    updateTransferButtons();
+}
+
+void FileManagerDialog::updateTransferButtons()
+{
+    const bool busy = (transferMode_ != TransferMode::None);
+
+    bool localFileSelected = false;
+    const auto localSelected = ui_->m_pTableLocal->selectedItems();
+    if (!localSelected.isEmpty()) {
+        QTableWidgetItem* nameItem = ui_->m_pTableLocal->item(localSelected.first()->row(), COL_NAME);
+        if (nameItem && !nameItem->data(ROLE_IS_DIR).toBool()) {
+            localFileSelected = true;
+        }
+    }
+
+    bool remoteFileSelected = false;
+    const auto remoteSelected = ui_->m_pTableRemote->selectedItems();
+    if (!remoteSelected.isEmpty()) {
+        QTableWidgetItem* nameItem = ui_->m_pTableRemote->item(remoteSelected.first()->row(), COL_NAME);
+        if (nameItem && !nameItem->data(ROLE_IS_DIR).toBool()) {
+            remoteFileSelected = true;
+        }
+    }
+
+    ui_->m_pButtonUpload->setEnabled(remoteConnected_ && !busy && localFileSelected);
+    ui_->m_pButtonDownload->setEnabled(remoteConnected_ && !busy && remoteFileSelected);
+    ui_->m_pButtonCancel->setEnabled(busy);
+}
 
 void FileManagerDialog::onUploadClicked()
 {
-    int row = ui->tableLocal->currentRow();
-    if (row < 0) {
-        QMessageBox::information(this, "Upload", "Please select a file or folder from the Local site to upload.");
+    if (!remoteConnected_ || transferMode_ != TransferMode::None) {
+        return;
+    }
+    const auto selected = ui_->m_pTableLocal->selectedItems();
+    if (selected.isEmpty()) {
+        return;
+    }
+    QTableWidgetItem* nameItem = ui_->m_pTableLocal->item(selected.first()->row(), COL_NAME);
+    if (!nameItem || nameItem->data(ROLE_IS_DIR).toBool()) {
         return;
     }
 
-    QTableWidgetItem* item = ui->tableLocal->item(row, 0);
-    if (!item) return;
+    const QString localPath = nameItem->data(ROLE_FULL_PATH).toString();
+    const QString fileName = nameItem->text();
 
-    QString localPath = item->data(Qt::UserRole).toString();
-
-    if (m_selectedDeviceIp.isEmpty()) {
-        QMessageBox::warning(this, "Upload", "No remote device selected.");
+    transferFile_.setFileName(localPath);
+    if (!transferFile_.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, tr("Upload Error"),
+                             tr("Cannot open local file: %1").arg(transferFile_.errorString()));
         return;
     }
 
-    ui->btnUpload->setEnabled(false);
-    ui->btnDownload->setEnabled(false);
-    ui->btnCancelTransfer->setEnabled(true);
-    ui->progressBar->setValue(0);
-    ui->lblTransferStatus->setText(QString("Starting upload: %1...").arg(item->text()));
+    QString remoteDest = remoteCurrentPath_;
+    if (!remoteDest.endsWith('/') && !remoteDest.endsWith('\\')) {
+        remoteDest += '/';
+    }
+    remoteDest += fileName;
 
-    m_service->uploadItem(m_selectedDeviceIp, localPath, m_currentRemotePath);
+    transferMode_ = TransferMode::Uploading;
+    transferTotalBytes_ = transferFile_.size();
+    transferDoneBytes_ = 0;
+    activeTransferName_ = fileName;
+
+    ui_->m_pProgressBar->setValue(0);
+    ui_->m_pLabelTransferStatus->setText(tr("Uploading %1...").arg(fileName));
+    updateTransferButtons();
+
+    QJsonObject req;
+    req["remotePath"] = remoteDest;
+    req["size"] = transferTotalBytes_;
+    tcpSocket_.write(fileshare::packMessage(
+        fileshare::MsgType::UploadStart, QJsonDocument(req).toJson(QJsonDocument::Compact)));
 }
 
 void FileManagerDialog::onDownloadClicked()
 {
-    int row = ui->tableRemote->currentRow();
-    if (row < 0) {
-        QMessageBox::information(this, "Download", "Please select a file or folder from the Remote site to download.");
+    if (!remoteConnected_ || transferMode_ != TransferMode::None) {
+        return;
+    }
+    const auto selected = ui_->m_pTableRemote->selectedItems();
+    if (selected.isEmpty()) {
+        return;
+    }
+    QTableWidgetItem* nameItem = ui_->m_pTableRemote->item(selected.first()->row(), COL_NAME);
+    if (!nameItem || nameItem->data(ROLE_IS_DIR).toBool()) {
         return;
     }
 
-    QTableWidgetItem* item = ui->tableRemote->item(row, 0);
-    if (!item) return;
+    const QString remotePath = nameItem->data(ROLE_FULL_PATH).toString();
+    const QString fileName = nameItem->text();
+    const QString localDest = QDir(localCurrentPath_).filePath(fileName);
 
-    QString remoteName = item->data(Qt::UserRole).toString();
-    QString remoteFullPath = m_currentRemotePath.endsWith("/") ? (m_currentRemotePath + remoteName) : (m_currentRemotePath + "/" + remoteName);
-
-    if (m_selectedDeviceIp.isEmpty()) {
-        QMessageBox::warning(this, "Download", "No remote device selected.");
+    transferFile_.setFileName(localDest);
+    if (!transferFile_.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QMessageBox::warning(this, tr("Download Error"),
+                             tr("Cannot open local file for writing: %1").arg(transferFile_.errorString()));
         return;
     }
 
-    ui->btnUpload->setEnabled(false);
-    ui->btnDownload->setEnabled(false);
-    ui->btnCancelTransfer->setEnabled(true);
-    ui->progressBar->setValue(0);
-    ui->lblTransferStatus->setText(QString("Starting download: %1...").arg(remoteName));
+    transferMode_ = TransferMode::Downloading;
+    transferTotalBytes_ = nameItem->data(ROLE_RAW_SIZE).toLongLong();
+    transferDoneBytes_ = 0;
+    activeTransferName_ = fileName;
 
-    m_service->downloadItem(m_selectedDeviceIp, remoteFullPath, m_currentLocalPath);
+    ui_->m_pProgressBar->setValue(0);
+    ui_->m_pLabelTransferStatus->setText(tr("Downloading %1...").arg(fileName));
+    updateTransferButtons();
+
+    QJsonObject req;
+    req["remotePath"] = remotePath;
+    tcpSocket_.write(fileshare::packMessage(
+        fileshare::MsgType::DownloadReq, QJsonDocument(req).toJson(QJsonDocument::Compact)));
 }
 
-void FileManagerDialog::onCancelTransferClicked()
+void FileManagerDialog::onCancelClicked()
 {
-    if (m_service) {
-        m_service->cancelTransfer();
+    if (transferMode_ == TransferMode::None) {
+        return;
     }
-    ui->btnUpload->setEnabled(true);
-    ui->btnDownload->setEnabled(true);
-    ui->btnCancelTransfer->setEnabled(false);
-    ui->progressBar->setValue(0);
-    ui->lblTransferStatus->setText("Transfer cancelled.");
-}
-
-void FileManagerDialog::onTransferProgress(const QString& filename, qint64 bytesDone, qint64 totalBytes, double speedMBs)
-{
-    int percent = totalBytes > 0 ? static_cast<int>((bytesDone * 100) / totalBytes) : 0;
-    ui->progressBar->setValue(percent);
-
-    ui->lblTransferStatus->setText(QString("Transferring %1: %2 / %3 (%4 MB/s)")
-        .arg(filename)
-        .arg(formatFileSize(bytesDone))
-        .arg(formatFileSize(totalBytes))
-        .arg(QString::number(speedMBs, 'f', 1)));
-}
-
-void FileManagerDialog::onTransferFinished(const QString& filename, bool success, const QString& message)
-{
-    ui->btnUpload->setEnabled(true);
-    ui->btnDownload->setEnabled(true);
-    ui->btnCancelTransfer->setEnabled(false);
-    ui->progressBar->setValue(success ? 100 : 0);
-
-    if (success) {
-        ui->lblTransferStatus->setText(QString("Successfully transferred %1").arg(filename));
-        // Refresh both views so the new file immediately appears
-        populateLocalDirectory(m_currentLocalPath);
-        onRemoteRefreshClicked();
-    } else {
-        ui->lblTransferStatus->setText(QString("Transfer failed: %1").arg(message));
+    if (tcpSocket_.state() == QAbstractSocket::ConnectedState) {
+        tcpSocket_.write(fileshare::packMessage(fileshare::MsgType::Cancel));
     }
+    finishTransfer(false, tr("Transfer cancelled"));
 }
 
-void FileManagerDialog::onStatusMessage(const QString& message)
+void FileManagerDialog::onSocketReadyRead()
 {
-    ui->lblTransferStatus->setText(message);
-}
+    readBuffer_.append(tcpSocket_.readAll());
 
-QString FileManagerDialog::formatFileSize(qint64 bytes) const
-{
-    if (bytes < 1024) {
-        return QString("%1 B").arg(bytes);
-    } else if (bytes < 1024 * 1024) {
-        return QString("%1 KB").arg(QString::number(bytes / 1024.0, 'f', 1));
-    } else if (bytes < 1024 * 1024 * 1024) {
-        return QString("%1 MB").arg(QString::number(bytes / (1024.0 * 1024.0), 'f', 1));
-    } else {
-        return QString("%1 GB").arg(QString::number(bytes / (1024.0 * 1024.0 * 1024.0), 'f', 2));
+    while (readBuffer_.size() >= 4) {
+        const quint32 payloadLen = qFromBigEndian<quint32>(
+            reinterpret_cast<const uchar*>(readBuffer_.constData()));
+        if (payloadLen == 0 || payloadLen > 64 * 1024 * 1024) {
+            disconnectFromPeer();
+            return;
+        }
+        if (readBuffer_.size() < static_cast<int>(4 + payloadLen)) {
+            break;
+        }
+
+        const quint8 type = static_cast<quint8>(readBuffer_[4]);
+        const QByteArray payload = readBuffer_.mid(5, static_cast<int>(payloadLen) - 1);
+        readBuffer_.remove(0, static_cast<int>(4 + payloadLen));
+
+        handleRemoteMessage(type, payload);
     }
 }
 
-QString FileManagerDialog::formatFileType(const QString& name, bool isDir) const
+void FileManagerDialog::handleRemoteMessage(quint8 type, const QByteArray& payload)
 {
-    if (isDir) {
-        return "File folder";
+    using fileshare::MsgType;
+    const MsgType msgType = static_cast<MsgType>(type);
+
+    switch (msgType) {
+    case MsgType::ListResp: {
+        const QJsonObject resp = QJsonDocument::fromJson(payload).object();
+        if (!resp["ok"].toBool()) {
+            ui_->m_pLabelTransferStatus->setText(resp["error"].toString());
+            return;
+        }
+
+        remoteCurrentPath_ = resp["path"].toString();
+        ui_->m_pEditRemotePath->setText(remoteCurrentPath_);
+
+        const QJsonArray entries = resp["entries"].toArray();
+        ui_->m_pTableRemote->setRowCount(0);
+        ui_->m_pTableRemote->setRowCount(entries.size());
+
+        int fileCount = 0;
+        int dirCount = 0;
+        qint64 totalSize = 0;
+
+        for (int row = 0; row < entries.size(); ++row) {
+            const QJsonObject obj = entries[row].toObject();
+            const QString name = obj["name"].toString();
+            const bool isDir = obj["isDir"].toBool();
+            const qint64 size = static_cast<qint64>(obj["size"].toDouble());
+            const QString fileType = obj["type"].toString();
+            const QString modified = obj["modified"].toString();
+
+            if (isDir) {
+                ++dirCount;
+            } else {
+                ++fileCount;
+                totalSize += size;
+            }
+
+            QString fullRemotePath = remoteCurrentPath_;
+            if (!fullRemotePath.endsWith('/') && !fullRemotePath.endsWith('\\')) {
+                fullRemotePath += '/';
+            }
+            fullRemotePath += name;
+
+            auto* nameItem = new QTableWidgetItem(
+                iconProvider_.icon(isDir ? QFileIconProvider::Folder : QFileIconProvider::File),
+                name);
+            nameItem->setData(ROLE_IS_DIR, isDir);
+            nameItem->setData(ROLE_FULL_PATH, fullRemotePath);
+            nameItem->setData(ROLE_RAW_SIZE, size);
+
+            auto* sizeItem = new QTableWidgetItem(isDir ? QString() : fileshare::formatSize(size));
+            sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+            auto* typeItem = new QTableWidgetItem(fileType);
+            auto* modItem = new QTableWidgetItem(modified);
+
+            ui_->m_pTableRemote->setItem(row, COL_NAME, nameItem);
+            ui_->m_pTableRemote->setItem(row, COL_SIZE, sizeItem);
+            ui_->m_pTableRemote->setItem(row, COL_TYPE, typeItem);
+            ui_->m_pTableRemote->setItem(row, COL_MODIFIED, modItem);
+        }
+
+        ui_->m_pLabelRemoteSummary->setText(
+            tr("%1 files and %2 directories. Total size: %3")
+                .arg(fileCount)
+                .arg(dirCount)
+                .arg(fileshare::formatSize(totalSize)));
+        updateTransferButtons();
+        break;
     }
-    int dotIndex = name.lastIndexOf('.');
-    if (dotIndex > 0) {
-        return QString("%1 file").arg(name.mid(dotIndex + 1).toUpper());
+
+    case MsgType::UploadReady: {
+        if (transferMode_ != TransferMode::Uploading) {
+            return;
+        }
+        const QJsonObject resp = QJsonDocument::fromJson(payload).object();
+        if (!resp["ok"].toBool()) {
+            finishTransfer(false, tr("Upload failed: %1").arg(resp["error"].toString()));
+            return;
+        }
+        sendNextUploadChunk();
+        break;
     }
-    return "File";
+
+    case MsgType::DownloadStart: {
+        if (transferMode_ != TransferMode::Downloading) {
+            return;
+        }
+        const QJsonObject resp = QJsonDocument::fromJson(payload).object();
+        if (!resp["ok"].toBool()) {
+            finishTransfer(false, tr("Download failed: %1").arg(resp["error"].toString()));
+            return;
+        }
+        transferTotalBytes_ = static_cast<qint64>(resp["size"].toDouble());
+        transferDoneBytes_ = 0;
+        break;
+    }
+
+    case MsgType::FileChunk: {
+        if (transferMode_ != TransferMode::Downloading || !transferFile_.isOpen()) {
+            return;
+        }
+        if (transferFile_.write(payload) != payload.size()) {
+            onCancelClicked();
+            ui_->m_pLabelTransferStatus->setText(tr("Write error: %1").arg(transferFile_.errorString()));
+            return;
+        }
+        transferDoneBytes_ += payload.size();
+        const int pct = (transferTotalBytes_ > 0)
+                            ? static_cast<int>((transferDoneBytes_ * 100) / transferTotalBytes_)
+                            : 100;
+        ui_->m_pProgressBar->setValue(qBound(0, pct, 100));
+        break;
+    }
+
+    case MsgType::TransferDone: {
+        if (transferMode_ == TransferMode::None) {
+            return;
+        }
+        const QJsonObject resp = QJsonDocument::fromJson(payload).object();
+        const bool ok = resp["ok"].toBool();
+        const TransferMode finishedMode = transferMode_;
+        if (ok) {
+            finishTransfer(true, tr("Completed: %1").arg(activeTransferName_));
+            if (finishedMode == TransferMode::Uploading) {
+                requestRemoteDirectory(remoteCurrentPath_);
+            } else if (finishedMode == TransferMode::Downloading) {
+                loadLocalDirectory(localCurrentPath_);
+            }
+        } else {
+            finishTransfer(false, tr("Transfer failed: %1").arg(resp["error"].toString()));
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
 }
 
-} // namespace inputleap
+void FileManagerDialog::onSocketBytesWritten(qint64 /*bytes*/)
+{
+    if (transferMode_ == TransferMode::Uploading) {
+        sendNextUploadChunk();
+    }
+}
+
+void FileManagerDialog::sendNextUploadChunk()
+{
+    while (transferMode_ == TransferMode::Uploading && tcpSocket_.bytesToWrite() < 256 * 1024) {
+        if (transferFile_.atEnd()) {
+            tcpSocket_.write(fileshare::packMessage(fileshare::MsgType::UploadEnd));
+            return;
+        }
+
+        const QByteArray chunk = transferFile_.read(fileshare::CHUNK_SIZE);
+        if (chunk.isEmpty()) {
+            if (!transferFile_.atEnd()) {
+                finishTransfer(false, tr("Read error during upload"));
+                return;
+            }
+            tcpSocket_.write(fileshare::packMessage(fileshare::MsgType::UploadEnd));
+            return;
+        }
+
+        tcpSocket_.write(fileshare::packMessage(fileshare::MsgType::FileChunk, chunk));
+        transferDoneBytes_ += chunk.size();
+
+        const int pct = (transferTotalBytes_ > 0)
+                            ? static_cast<int>((transferDoneBytes_ * 100) / transferTotalBytes_)
+                            : 100;
+        ui_->m_pProgressBar->setValue(qBound(0, pct, 100));
+    }
+}
+
+void FileManagerDialog::finishTransfer(bool ok, const QString& statusMessage)
+{
+    const bool wasDownloading = (transferMode_ == TransferMode::Downloading);
+    const QString filePath = transferFile_.fileName();
+    if (transferFile_.isOpen()) {
+        transferFile_.close();
+    }
+    if (!ok && wasDownloading && !filePath.isEmpty()) {
+        QFile::remove(filePath);
+    }
+
+    transferMode_ = TransferMode::None;
+    transferTotalBytes_ = 0;
+    transferDoneBytes_ = 0;
+    activeTransferName_.clear();
+
+    ui_->m_pProgressBar->setValue(ok ? 100 : 0);
+    ui_->m_pLabelTransferStatus->setText(statusMessage);
+    updateTransferButtons();
+}
